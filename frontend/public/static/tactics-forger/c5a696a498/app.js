@@ -6635,6 +6635,7 @@ async function showPlay(key, flat) {
   if (!meta) return (location.hash = track === 'tactics' && MOVED[key] ? hrefPlay(splitKey(key)[1], flat, splitKey(key)[0]) : hrefHome());
   const theme = await loadTheme(key);
   const tp = themeProgress(key);
+  const tpTrack = track;
   const set = theme.sets[flat];
   if (!set) return (location.hash = hrefTheme(key));
   // Trying ahead: past an uncleared set at or above where your ladder starts (not set 1: placement
@@ -6684,6 +6685,8 @@ async function showPlay(key, flat) {
   // The set counts as soon as its last puzzle is done, even if you leave without opening the
   // results. Returns the function that shows them.
   function settleSet({ results, puzzleMs, runId, runStart, runMs, snapAtStart, newlySolved }) {
+    // Looked up again: a save from another device during the set replaces the copy the set started with.
+    const tp = (store(tpTrack)[key] ??= { frontier: 0, stars: {}, start: 0 });
     if (progress.openSets) delete progress.openSets[oid];
     delete tp.own;
     const score = results.filter(Boolean).length + removedN;
@@ -7831,7 +7834,59 @@ function markUnsynced(on) {
 function cloudSaveSoon(delay = 4000) {
   clearTimeout(cloud.timer);
   cloud.timer = setTimeout(() => void cloudSave(), delay);
+  cloud.waiting = true;
 }
+// Another tab, device or site (beta and the main site share one account) may have saved since this page
+// loaded. Coming back to the page brings that in and redraws it. Only on pages that just show your
+// progress: a set, a test, the Custom page and the repertoire picker hold on to the copy they started
+// with, so there it waits until you move to another page.
+const REFRESH_PAGES = /^#?\/?((o|e)(\/theme\/[^/]+)?|theme\/[^/]+|m|stats|leaderboard|info)?(\/(dojo|puzzles|weekly|sessions))?\/?$/;
+const canRefresh = () => !runState && !review && REFRESH_PAGES.test(location.hash);
+// Shows progress that was just merged in, without losing your place on the page.
+function cloudRedraw() {
+  cloud.stale = !canRefresh();
+  if (cloud.stale) return;
+  if (catalogs.openings) refreshSpecialty();
+  ringView.openings = undefined;
+  renderStats();
+  const y = window.scrollY;
+  route();
+  requestAnimationFrame(() => window.scrollTo(0, y));
+}
+async function cloudRefresh() {
+  if (!cloud.ready || cloud.refreshing || Date.now() - (cloud.checkedAt ?? 0) < 10e3) return;
+  cloud.behind = cloud.saving || !canRefresh();
+  if (cloud.behind) return;
+  cloud.refreshing = true;
+  cloud.checkedAt = Date.now();
+  try {
+    const res = await askHost('load');
+    if (!res?.ok || !res.data.progress || cloud.saving || res.data.version <= cloud.version) return;
+    if (res.username && res.username !== cloud.username) return; // signed in as someone else: a reload sorts it out
+    if (!canRefresh()) return void (cloud.behind = true); // started a set meanwhile
+    const merged = { ...mergeProgress(progress, res.data.progress), owner: cloud.username };
+    const extra = JSON.stringify(merged) !== JSON.stringify(res.data.progress);
+    setProgress(merged);
+    cloud.version = res.data.version;
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(progress)); } catch {}
+    if (extra) cloudSaveSoon();
+    cloudRedraw();
+  } catch {} finally {
+    cloud.refreshing = false;
+  }
+}
+window.addEventListener('hashchange', () => {
+  cloud.stale = false; // the new page is drawn from the merged progress
+  if (cloud.behind) void cloudRefresh();
+});
+// Leaving the page saves right away instead of after the usual few seconds.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    if (cloud.stale) cloudRedraw();
+    return void cloudRefresh();
+  }
+  if (cloud.ready && cloud.waiting) cloudSaveSoon(0);
+});
 
 // The leaderboard numbers that go with each save.
 function cloudSummary() {
@@ -7850,6 +7905,7 @@ async function cloudSave(retry = true) {
   if (!cloud.ready) return;
   if (cloud.saving) { cloud.again = true; return; }
   cloud.saving = true;
+  cloud.waiting = false;
   try {
     const savedAt = progress.savedAt;
     const summary = cloudSummary();
@@ -7865,6 +7921,8 @@ async function cloudSave(retry = true) {
         setProgress({ ...mergeProgress(progress, latest.data.progress), owner: cloud.username });
         cloud.version = latest.data.version;
         renderStats();
+        cloud.stale = true; // the page still shows the copy from before; redrawn when you come back to it
+        if (document.visibilityState === 'hidden') cloudRedraw();
       }
       cloud.saving = false;
       return cloudSave(false);
